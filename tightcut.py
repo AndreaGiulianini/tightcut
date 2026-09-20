@@ -68,6 +68,12 @@ ENCODER_ARGS = {
     "libx264": ["-crf", "20", "-preset", "veryfast"],
 }
 
+ENCODER_CODECS = {
+    "h264_videotoolbox": "h264",
+    "h264_nvenc": "h264",
+    "libx264": "h264",
+}
+
 
 @dataclass
 class Word:
@@ -133,15 +139,37 @@ def probe_duration(path: Path) -> float:
     return float(out.strip())
 
 
-def probe_fps(path: Path) -> float:
-    """Average frame rate of the first video stream, as a float."""
+def _parse_rate(rate: str) -> float:
+    """Parse an ffprobe frame-rate value such as ``30000/1001``."""
+    num, _, den = rate.strip().partition("/")
+    return float(num) / float(den) if den else float(num)
+
+
+def probe_frame_rates(path: Path) -> tuple[float, float]:
+    """Return (nominal, average) frame rates for the first video stream."""
     out = check_ff_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=r_frame_rate",
+        "-show_entries", "stream=r_frame_rate,avg_frame_rate",
         "-of", "default=noprint_wrappers=1:nokey=1", str(path),
-    ], f"ffprobe (fps of {path.name})")
-    num, _, den = out.strip().partition("/")
-    return float(num) / float(den) if den else float(num)
+    ], f"ffprobe (frame rates of {path.name})")
+    nominal, average = out.splitlines()
+    return _parse_rate(nominal), _parse_rate(average)
+
+
+def probe_video_codec(path: Path) -> str:
+    """Codec name of the first video stream."""
+    return check_ff_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+    ], f"ffprobe (video codec of {path.name})").strip()
+
+
+def is_variable_frame_rate(nominal_fps: float, average_fps: float) -> bool:
+    """Whether ffprobe reports materially different nominal and average rates."""
+    # Even one dropped/long frame makes frame-count-based smart cutting unsafe.
+    # Keep only a tiny tolerance for decimal/rational representation noise.
+    return abs(nominal_fps - average_fps) > max(0.0001, nominal_fps * 0.000001)
 
 
 def probe_keyframes(path: Path) -> list[float]:
@@ -401,8 +429,27 @@ def assemble(
     if mode == "full":
         _assemble_full(video, keeps, output, encoder)
         return
+    source_codec = probe_video_codec(video)
+    encoded_codec = ENCODER_CODECS[encoder]
+    if source_codec != encoded_codec:
+        warn(
+            "[!] Smart-cut cannot safely splice "
+            f"{encoded_codec.upper()} boundary fragments into a "
+            f"{source_codec.upper()} source; using full encode to preserve A/V sync."
+        )
+        _assemble_full(video, keeps, output, encoder)
+        return
+    nominal_fps, average_fps = probe_frame_rates(video)
+    if is_variable_frame_rate(nominal_fps, average_fps):
+        warn(
+            "[!] Variable-frame-rate input detected "
+            f"({nominal_fps:.3f} nominal / {average_fps:.3f} average fps); "
+            "using full encode to preserve A/V sync."
+        )
+        _assemble_full(video, keeps, output, encoder)
+        return
     keyframes = load_or_probe_keyframes(video, no_cache)
-    fps = probe_fps(video)
+    fps = average_fps
     gop = (keyframes[-1] - keyframes[0]) / max(1, len(keyframes) - 1) if len(keyframes) >= 2 else 0.0
     info(f"[*] Found {len(keyframes)} keyframes (~{gop:.2f}s GOP, {fps:.3f} fps)")
     _assemble_smart(video, keeps, output, encoder, keyframes, fps)
