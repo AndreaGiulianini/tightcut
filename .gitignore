@@ -1,28 +1,14 @@
-# transcription + keyframe caches & transient ffmpeg filter scripts
-*.whisper.json
-*.keyframes.json
-*.filter.txt
-*.afilter.txt
-*.concat.txt
+/target
 
-# typical output files
-*.cut.mov
-*.cut.mp4
-
-# user-supplied source video (don't commit large media)
+# videos, sources and results
 *.mov
+*.mp4
+*.mkv
 
-# python
-__pycache__/
-*.pyc
-*.pyo
-
-# macos
+# macOS
 .DS_Store
 
-# editors / IDEs
+# editors and tools
 .vscode/
 .idea/
-
-# claude code artifacts
 .claude/
