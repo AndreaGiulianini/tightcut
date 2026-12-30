@@ -102,3 +102,33 @@ fn mel_filters() -> Vec<(usize, Vec<f32>)> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tone_lights_up_its_band() {
+        let tone =
+            |hz: f32, n: usize| (std::f32::consts::TAU * hz * n as f32 / RATE as f32).sin() * 0.1;
+        // A second at 300 Hz, then one at 3 kHz.
+        let pcm: Vec<f32> =
+            (0..2 * RATE).map(|n| tone(if n < RATE { 300.0 } else { 3000.0 }, n)).collect();
+        let (frames, data) = Fbank::new().compute(&pcm);
+        assert_eq!((frames, data.len()), (99, 99 * FEATURES));
+
+        // Bands are equally spaced in mel, from 20 Hz to 8 kHz.
+        let mel = |hz: f32| 1127.0 * (1.0 + hz / 700.0).ln();
+        let band = |hz| ((mel(hz) - mel(20.0)) / (mel(8000.0) - mel(20.0)) * 81.0) as usize - 1;
+        for (frame, low, high) in [(20, true, false), (80, false, true)] {
+            let features = &data[frame * FEATURES..][..MELS];
+            assert_eq!(features[band(300.0)] > 0.0, low);
+            assert_eq!(features[band(3000.0)] > 0.0, high);
+        }
+    }
+
+    #[test]
+    fn too_little_sound_has_no_frames() {
+        assert_eq!(Fbank::new().compute(&[0.0; 100]).0, 0);
+    }
+}

@@ -1,10 +1,11 @@
 //! Everything that goes through the `ffmpeg` and `ffprobe` executables.
 
 use crate::plan::Span;
+use crate::splice;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -15,8 +16,7 @@ pub struct Media {
     pub path: PathBuf,
     pub duration: f64,
     pub video: Option<Video>,
-    /// Sample rate and channel count of the first audio track.
-    pub audio: (u32, u32),
+    pub audio: AudioFormat,
 }
 
 pub struct Video {
@@ -29,6 +29,18 @@ impl Video {
     pub fn ten_bit(&self) -> bool {
         self.pixels.contains("p10") || self.pixels.contains("p010")
     }
+
+    /// Whether to encode in HEVC: H.264 encoders are mostly limited to 8 bits.
+    pub fn needs_hevc(&self) -> bool {
+        self.codec == "hevc" || self.ten_bit()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct AudioFormat {
+    /// Samples per second.
+    pub rate: u32,
+    pub channels: u32,
 }
 
 /// Lowercase extension of a path, empty if there is none.
@@ -125,44 +137,46 @@ impl Media {
             path: path.to_owned(),
             duration: text(&json["format"]["duration"]).parse().context("unknown duration")?,
             video,
-            audio: (
-                text(&audio["sample_rate"]).parse().context("unknown sample rate")?,
+            audio: AudioFormat {
+                rate: text(&audio["sample_rate"]).parse().context("unknown sample rate")?,
                 // Surround mixes are folded down to stereo.
-                audio["channels"].as_u64().unwrap_or(2).clamp(1, 2) as u32,
-            ),
+                channels: audio["channels"].as_u64().unwrap_or(2).clamp(1, 2) as u32,
+            },
         })
     }
 
     /// The first audio track as raw samples, starting exactly at time zero.
-    fn decode_audio(&self, rate: u32, channels: u32) -> Command {
+    fn decode_audio(&self, format: AudioFormat) -> Command {
         let mut command = ffmpeg();
         command
             .arg("-i")
             .arg(&self.path)
-            .args(["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0", "-f", "f32le"])
-            .args(["-ar", &rate.to_string(), "-ac", &channels.to_string(), "pipe:1"])
+            .args(["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0"])
+            .args(raw(format))
+            .arg("pipe:1")
             .stdout(Stdio::piped());
         command
     }
 
     /// The whole audio, mono, at [`RATE`].
     pub fn pcm(&self) -> Result<Vec<f32>> {
-        Ok(samples(&run(&mut self.decode_audio(RATE as u32, 1))?))
+        let format = AudioFormat { rate: RATE as u32, channels: 1 };
+        Ok(splice::from_bytes(&run(&mut self.decode_audio(format))?))
     }
 
     /// Encodes the kept parts of the audio, one after the other, into `output`.
     pub fn splice_audio(&self, keeps: &[Span], output: &Path) -> Result<()> {
-        let (rate, channels) = self.audio;
-        let mut decoder = Process::spawn(&mut self.decode_audio(rate, channels))?;
-        // Apple's encoder is the better one. Other formats get ffmpeg's default.
-        let codec: &[&str] = match extension(output).as_str() {
-            "mov" | "mp4" | "m4a" if cfg!(target_os = "macos") => &["-c:a", "aac_at"],
-            "mov" | "mp4" | "m4a" => &["-c:a", "aac"],
-            _ => &[],
-        };
+        let mut format = self.audio;
+        let mut codec: &[&str] = &[]; // ffmpeg's default for the file type
+        if matches!(extension(output).as_str(), "mov" | "mp4" | "m4a") {
+            // Apple's encoder is the better one, but stops at 48 kHz.
+            codec = if cfg!(target_os = "macos") { &["-c:a", "aac_at"] } else { &["-c:a", "aac"] };
+            format.rate = format.rate.min(48_000);
+        }
+        let mut decoder = Process::spawn(&mut self.decode_audio(format))?;
         let mut encoder = Process::spawn(
             ffmpeg()
-                .args(["-f", "f32le", "-ar", &rate.to_string(), "-ac", &channels.to_string()])
+                .args(raw(format))
                 .args(["-i", "pipe:0"])
                 .args(codec)
                 .args(["-b:a", "192k"])
@@ -173,108 +187,24 @@ impl Media {
         let mut source = BufReader::with_capacity(1 << 18, source);
         let sink = encoder.child.stdin.take().context("no pipe")?;
         let sink = BufWriter::with_capacity(1 << 18, sink);
-        let spliced = splice(&mut source, sink, rate, channels as usize, keeps);
+        let spliced = splice::splice(&mut source, sink, format, keeps);
         // If the encoder failed, its own message says more than a broken pipe.
         encoder.finish()?;
         spliced?;
         // Read what follows the last span, so that the decoder can end too.
-        std::io::copy(&mut source, &mut std::io::sink())?;
+        io::copy(&mut source, &mut io::sink())?;
         decoder.finish()
     }
 }
 
-/// Little-endian bytes, as piped by ffmpeg, to numbers.
-fn samples(bytes: &[u8]) -> Vec<f32> {
-    bytes.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+/// ffmpeg options for the audio we exchange with it, which has no header.
+fn raw(format: AudioFormat) -> [String; 6] {
+    let AudioFormat { rate, channels } = format;
+    ["-f", "f32le", "-ar", &rate.to_string(), "-ac", &channels.to_string()].map(String::from)
 }
 
 fn ratio(json: &Value) -> Option<f64> {
     let (num, den) = json.as_str()?.split_once('/')?;
     let value = num.parse::<f64>().ok()? / den.parse::<f64>().ok()?;
     (value.is_finite() && value > 0.0).then_some(value)
-}
-
-/// Half the length of the crossfade that hides each joint, in seconds.
-const FADE: f64 = 0.008;
-
-/// Copies the kept spans of interleaved f32 audio, to the sample, crossfading
-/// over the joints. The fade uses the sound just outside each span, so it does
-/// not change the length of the result.
-fn splice(
-    mut input: impl Read,
-    mut output: impl Write,
-    rate: u32,
-    channels: usize,
-    keeps: &[Span],
-) -> Result<()> {
-    let width = channels * 4;
-    let half = (FADE * rate as f64) as i64;
-    let mut position = -half; // the source is preceded by silence
-    let mut read = |from: i64, to: i64| -> Result<Vec<f32>> {
-        let skip = from.max(0) - position.max(0);
-        std::io::copy(&mut input.by_ref().take(skip as u64 * width as u64), &mut std::io::sink())?;
-        position = to;
-        // Missing samples, before the start or after the end, stay silent.
-        let mut bytes = vec![0; (to - from) as usize * width];
-        let mut filled = (-from).max(0) as usize * width;
-        while filled < bytes.len() {
-            match input.read(&mut bytes[filled..])? {
-                0 => break,
-                n => filled += n,
-            }
-        }
-        Ok(samples(&bytes))
-    };
-    let mut write = |samples: &[f32]| -> Result<()> {
-        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        Ok(output.write_all(&bytes)?)
-    };
-
-    let fade = 2 * half as usize;
-    let crossfade = |old: &[f32], new: &[f32]| -> Vec<f32> {
-        (0..fade * channels)
-            .map(|i| {
-                let angle =
-                    ((i / channels) as f32 + 0.5) / fade as f32 * std::f32::consts::FRAC_PI_2;
-                old[i] * angle.cos() + new[i] * angle.sin()
-            })
-            .collect()
-    };
-    let silence = vec![0f32; fade * channels];
-    let mut last = silence.clone();
-    for (i, keep) in keeps.iter().enumerate() {
-        let (from, to) =
-            ((keep.start * rate as f64).round() as i64, (keep.end * rate as f64).round() as i64);
-        let joint = crossfade(&last, &read(from - half, from + half)?);
-        write(&joint[if i == 0 { half as usize * channels } else { 0 }..])?;
-        let mut at = from + half;
-        while at < to - half {
-            let next = (at + rate as i64).min(to - half);
-            write(&read(at, next)?)?;
-            at = next;
-        }
-        last = read(to - half, to + half)?;
-    }
-    write(&crossfade(&last, &silence)[..half as usize * channels])?;
-    output.flush()?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splice_is_exact_to_the_sample() {
-        // A ramp makes every sample tell where it came from.
-        let source: Vec<u8> = (0..48_000).flat_map(|i| (i as f32).to_le_bytes()).collect();
-        let keeps = [Span::new(0.0, 0.25), Span::new(0.5, 0.75), Span::new(0.9, 1.0)];
-        let mut out = vec![];
-        splice(source.as_slice(), &mut out, 48_000, 1, &keeps).unwrap();
-        let out = samples(&out);
-        assert_eq!(out.len(), 12_000 + 12_000 + 4_800);
-        assert_eq!(out[6_000], 6_000.0);
-        assert_eq!(out[12_000 + 6_000], 24_000.0 + 6_000.0);
-        assert_eq!(out[24_000 + 2_000], 43_200.0 + 2_000.0);
-    }
 }

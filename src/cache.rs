@@ -1,121 +1,67 @@
-//! Models and past analyses, kept in the user's cache directory.
+//! The user's cache directory, and the analyses remembered in it.
 
-use anyhow::{Context, Result, ensure};
-use candle_core::{DType, Device};
+use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-struct Remote {
-    file: &'static str,
-    url: &'static str,
-    sha256: &'static str,
-    megabytes: u32,
-}
-
-const FILLERS: Remote = Remote {
-    file: "filled-pause-f16.safetensors",
-    url: "https://huggingface.co/classla/wav2vecbert2-filledPause/resolve/de8def4ea3c32254a78a6bfdcb34a81ae13e5663/model.safetensors",
-    sha256: "ce45cba63a78291b87bc881efb999a5b6fa690c582a849bd0b146c77c0e07a00",
-    megabytes: 2322,
-};
-
-const SPEECH: Remote = Remote {
-    file: "parakeet-ultra-q8.gguf",
-    url: "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q8_0.gguf",
-    sha256: "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
-    megabytes: 740,
-};
-
-fn root() -> Result<PathBuf> {
+/// The subdirectory `name` of the cache, created if needed.
+pub fn dir(name: &str) -> Result<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let base = var("XDG_CACHE_HOME")
         .or_else(|| var("LOCALAPPDATA"))
         .or_else(|| Some(var("HOME")?.join(".cache")))
         .context("no home directory")?;
-    Ok(base.join("tightcut"))
+    let dir = base.join("tightcut").join(name);
+    fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    Ok(dir)
 }
 
-type Progress<'a> = &'a dyn Fn(&str, u64, u64);
-
-/// The filled-pause model, downloaded on first use.
-pub fn filler_model(progress: Progress) -> Result<PathBuf> {
-    // Published in 32 bits; the GPU runs it in 16, which is half the disk space
-    // and loads faster.
-    get(&FILLERS, progress, |raw, out| {
-        let mut tensors = candle_core::safetensors::load(raw, &Device::Cpu)?;
-        for tensor in tensors.values_mut() {
-            *tensor = tensor.to_dtype(DType::F16)?;
-        }
-        Ok(candle_core::safetensors::save(&tensors, out)?)
-    })
-}
-
-/// The speech recogniser, downloaded on first use.
-pub fn speech_model(progress: Progress) -> Result<PathBuf> {
-    get(&SPEECH, progress, |raw, out| Ok(fs::rename(raw, out)?))
-}
-
-fn get(
-    remote: &Remote,
-    progress: Progress,
-    install: impl Fn(&Path, &Path) -> Result<()>,
-) -> Result<PathBuf> {
-    let dir = root()?.join("models");
-    let path = dir.join(remote.file);
-    if path.exists() {
-        return Ok(path);
+/// Returns what was found in `media` the last time, or computes and remembers it.
+/// With `fresh` it is always computed.
+pub fn remember<T: Serialize + DeserializeOwned>(
+    media: &Path,
+    what: &str,
+    fresh: bool,
+    compute: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let path = dir("analysis")?.join(format!("{}-{what}.json", key(media)?));
+    if !fresh && let Some(value) = load(&path) {
+        return Ok(value);
     }
-    fs::create_dir_all(&dir)?;
-    let mut raw = tempfile::NamedTempFile::new_in(&dir)?;
-    download(remote, raw.as_file_mut(), progress)
-        .with_context(|| format!("cannot download {}", remote.url))?;
-    // Moved in place only when complete, so an interruption leaves no half model.
-    let ready = tempfile::NamedTempFile::new_in(&dir)?.into_temp_path();
-    install(raw.path(), &ready)?;
-    ready.persist(&path)?;
-    Ok(path)
+    let value = compute()?;
+    fs::write(&path, serde_json::to_vec(&value)?)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(value)
 }
 
-fn download(remote: &Remote, file: &mut File, progress: Progress) -> Result<()> {
-    let label = format!("downloading {}", remote.file);
-    let mut body = ureq::get(remote.url).call()?.into_body().into_reader();
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 1 << 20];
-    let mut done = 0;
-    loop {
-        let n = body.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buffer[..n])?;
-        hash.update(&buffer[..n]);
-        done += n as u64;
-        progress(&label, done, remote.megabytes as u64 * 1_000_000);
-    }
-    file.flush()?;
-    ensure!(format!("{:x}", hash.finalize()) == remote.sha256, "the file is corrupted");
-    Ok(())
-}
-
-/// Where the analysis of a media file is remembered. The name depends on the
-/// file's path, size and date, so an edited file is analysed again.
-pub fn analysis_path(media: &Path, what: &str) -> Result<PathBuf> {
-    let meta = fs::metadata(media)?;
-    let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-    let version = env!("CARGO_PKG_VERSION");
-    let key = format!("{version}|{}|{}|{modified}", media.canonicalize()?.display(), meta.len());
-    let name = format!("{:x}", Sha256::digest(key));
-    Ok(root()?.join("analysis").join(format!("{}-{what}.json", &name[..20])))
-}
-
-pub fn load<T: DeserializeOwned>(path: &Path) -> Option<T> {
+/// Nothing if the file is missing or unreadable: it is computed again.
+fn load<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-pub fn store(path: &Path, value: &impl Serialize) -> Result<()> {
-    fs::create_dir_all(path.parent().context("no parent")?)?;
-    Ok(fs::write(path, serde_json::to_vec(value)?)?)
+/// Identifies the content of a file by its path, size and date, so that an
+/// edited file is analysed again. So does a new version of the program.
+fn key(media: &Path) -> Result<String> {
+    let meta = fs::metadata(media)?;
+    let modified = meta.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let version = env!("CARGO_PKG_VERSION");
+    let text = format!("{version}|{}|{}|{modified}", media.canonicalize()?.display(), meta.len());
+    Ok(format!("{:x}", Sha256::digest(text))[..20].to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_files_have_another_key() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let before = key(file.path()).unwrap();
+        assert_eq!(key(file.path()).unwrap(), before);
+        fs::write(file.path(), "longer").unwrap();
+        assert_ne!(key(file.path()).unwrap(), before);
+    }
 }

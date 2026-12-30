@@ -314,3 +314,23 @@ pub fn spans(probs: &[f32]) -> Vec<Span> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_long_and_confident_runs_count() {
+        let mut probs = vec![0.0; 100];
+        probs[10..20].fill(0.9);
+        probs[30..36].fill(0.9); // 0.12 s, too short
+        probs[50..70].fill(0.6); // never sure
+        probs[90..].fill(0.95); // up to the end
+        let expected = [Span::new(0.2, 0.4), Span::new(1.8, 2.0)];
+        let found = spans(&probs);
+        assert_eq!(found.len(), expected.len());
+        for (a, b) in found.iter().zip(&expected) {
+            assert!((a.start - b.start).abs() < 1e-9 && (a.end - b.end).abs() < 1e-9, "{a:?}");
+        }
+    }
+}

@@ -1,23 +1,31 @@
 //! tightcut: removes silences and filler words from a video, locally.
 
+mod analysis;
 mod cache;
+mod encoder;
 mod fbank;
 mod fillers;
 mod media;
+mod models;
 mod mp4;
 mod plan;
 mod render;
+mod smart;
+mod splice;
+mod temp;
+mod ui;
 mod vad;
 mod words;
 
+use analysis::Analysis;
 use anyhow::{Result, ensure};
 use clap::Parser;
-use indicatif::{ProgressBar, ProgressStyle};
+use encoder::Encoder;
 use media::Media;
 use plan::{Cut, Reason, Span};
-use render::Encoder;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
+use ui::Ui;
 
 /// Remove silences and filler words from a video, locally.
 #[derive(Parser)]
@@ -25,7 +33,7 @@ use std::path::{Path, PathBuf};
 struct Args {
     /// Video or audio file, anything ffmpeg can read
     input: PathBuf,
-    /// Output file [default: <input>.cut.<ext>]
+    /// Output file, replaced if it exists [default: <input>.cut.<ext>]
     #[arg(short, long)]
     output: Option<PathBuf>,
     /// Shorten the pauses longer than this, in seconds
@@ -41,7 +49,8 @@ struct Args {
     #[arg(long)]
     aggressive: bool,
     /// Discourse markers for --aggressive, separated by commas
-    #[arg(long, value_name = "WORDS", default_value = words::DEFAULT, hide_default_value = true)]
+    #[arg(long, value_name = "WORDS", requires = "aggressive")]
+    #[arg(default_value = words::DEFAULT, hide_default_value = true)]
     markers: String,
     /// Video encoder
     #[arg(long, value_enum, default_value_t = Encoder::Auto)]
@@ -66,55 +75,74 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(args.max_silence >= 0.0 && args.pad >= 0.0, "times cannot be negative");
+    temp::clean_on_interrupt()?;
     let ui = Ui::new(args.quiet);
 
     let media = Media::probe(&args.input)?;
-    let output = match &args.output {
-        Some(path) => path.clone(),
-        None => default_output(&args.input, media.video.is_some()),
-    };
-    let same = output.canonicalize().is_ok_and(|o| args.input.canonicalize().is_ok_and(|i| i == o));
-    ensure!(!same, "the output would overwrite the input");
+    let default = || default_output(&args.input, media.video.is_some());
+    let output = args.output.clone().unwrap_or_else(default);
+    if !args.dry_run {
+        check_output(&args.input, &output)?;
+    }
 
     let cuts = find_cuts(&args, &media, &ui)?;
     let keeps = plan::keeps(&cuts, media.duration);
     ui.clear();
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string(&Report {
-                duration: media.duration,
-                cuts: &cuts,
-                keeps: &keeps
-            })?
-        );
+        let report = Report { duration: media.duration, cuts: &cuts, keeps: &keeps };
+        println!("{}", serde_json::to_string(&report)?);
+    } else if args.dry_run {
+        list(&cuts);
     }
-    summary(&args, &cuts, media.duration);
+    ui.say(&summary(&args, &cuts, media.duration));
     if args.dry_run {
         return Ok(());
     }
+
     // In a silent file only the padding at the two ends is left.
     ensure!(keeps.iter().any(|k| k.len() > 2.0 * args.pad), "no speech was found");
-
-    let encoder = args.encoder.resolve();
-    match &media.video {
-        None => media.splice_audio(&keeps, &output)?,
-        Some(video) => {
-            let progress = |stage: &str, done, total| ui.progress(stage, done, total);
-            let copied = !args.full
-                && render::smart(&media, video, &keeps, &output, encoder, progress)
-                    .inspect_err(|e| ui.say(&format!("Encoding the whole video again: {e:#}")))
-                    .is_ok();
-            if !copied {
-                render::full(&media, video, &keeps, &output, encoder, progress)?;
-            }
-        }
-    }
+    render::render(&media, &keeps, &output, args.encoder, args.full, &ui)?;
     ui.clear();
     ui.say(&format!("Wrote {}", output.display()));
     Ok(())
 }
 
+fn default_output(input: &Path, video: bool) -> PathBuf {
+    let extension = media::extension(input);
+    let extension = match (video, extension.as_str()) {
+        (true, "mp4" | "m4v" | "mov") => &extension,
+        (true, _) => "mp4",
+        (false, "mp3" | "wav" | "flac") => &extension,
+        (false, _) => "m4a",
+    };
+    input.with_extension(format!("cut.{extension}"))
+}
+
+/// Finds out now, not after minutes of work, that the output cannot be written.
+fn check_output(input: &Path, output: &Path) -> Result<()> {
+    let folder = render::folder(output);
+    ensure!(folder.is_dir(), "there is no folder {}", folder.display());
+    ensure!(!output.is_dir(), "{} is a folder", output.display());
+    ensure!(output.extension().is_some(), "the output needs an extension, such as .mp4");
+    let same = output.canonicalize().is_ok_and(|o| input.canonicalize().is_ok_and(|i| i == o));
+    ensure!(!same, "the output would replace the input");
+    Ok(())
+}
+
+fn find_cuts(args: &Args, media: &Media, ui: &Ui) -> Result<Vec<Cut>> {
+    let analysis = Analysis::new(media, args.no_cache, ui);
+    let pauses = analysis.pauses()?;
+    let fillers = if args.no_fillers { vec![] } else { analysis.fillers()? };
+    let markers = if args.aggressive {
+        words::markers(&analysis.words()?, &args.markers, &pauses)
+    } else {
+        vec![]
+    };
+    let settings = plan::Settings { max_silence: args.max_silence, pad: args.pad };
+    Ok(plan::cuts(&pauses, &fillers, &markers, &settings))
+}
+
+/// What `--json` prints.
 #[derive(Serialize)]
 struct Report<'a> {
     duration: f64,
@@ -122,96 +150,15 @@ struct Report<'a> {
     keeps: &'a [Span],
 }
 
-fn find_cuts(args: &Args, media: &Media, ui: &Ui) -> Result<Vec<Cut>> {
-    let progress = |stage: &str, done: u64, total: u64| ui.progress(stage, done, total);
-    // Decoded once, and only if some analysis is missing from the cache.
-    let pcm = std::cell::OnceCell::new();
-    let pcm = || -> Result<&Vec<f32>> {
-        if pcm.get().is_none() {
-            progress("reading audio", 0, 0);
-            let _ = pcm.set(media.pcm()?);
-        }
-        Ok(pcm.get().expect("just set"))
-    };
-
-    let pauses: Vec<Span> = cached(args, "pauses", || {
-        let pcm = pcm()?;
-        progress("finding pauses", 0, 0);
-        vad::pauses(pcm)
-    })?;
-    let mut fillers: Vec<Span> = vec![];
-    if !args.no_fillers {
-        fillers = cached(args, "fillers", || {
-            let model = cache::filler_model(&progress)?;
-            let pcm = pcm()?;
-            progress("loading model", 0, 0);
-            let model = fillers::FillerModel::load(&model)?;
-            let total = media.duration as u64;
-            let probs =
-                model.probabilities(pcm, |s| progress("finding fillers", s as u64, total))?;
-            Ok(fillers::spans(&probs))
-        })?;
+fn list(cuts: &[Cut]) {
+    for Cut { span, reason } in cuts {
+        let (start, end) = (clock(span.start), clock(span.end));
+        println!("{start} -> {end}  {:5.2}s  {}", span.len(), reason.name());
     }
-    let mut markers = vec![];
-    if args.aggressive {
-        let words: Vec<words::Word> = cached(args, "words", || {
-            let model = cache::speech_model(&progress)?;
-            let pcm = pcm()?;
-            progress("transcribing", 0, 0);
-            words::transcribe(&model, pcm)
-        })?;
-        markers = words::markers(&words, &args.markers, &pauses);
-    }
-    let settings = plan::Settings { max_silence: args.max_silence, pad: args.pad };
-    Ok(plan::cuts(&pauses, &fillers, &markers, &settings))
 }
 
-/// Returns the remembered result, or computes and remembers it. Changing the
-/// thresholds is then instantaneous, since they only affect the plan.
-fn cached<T: Serialize + DeserializeOwned>(
-    args: &Args,
-    what: &str,
-    compute: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    let path = cache::analysis_path(&args.input, what)?;
-    if !args.no_cache
-        && let Some(value) = cache::load(&path)
-    {
-        return Ok(value);
-    }
-    let value = compute()?;
-    cache::store(&path, &value)?;
-    Ok(value)
-}
-
-fn default_output(input: &Path, video: bool) -> PathBuf {
-    let extension = media::extension(input);
-    let extension = match (video, extension.as_str()) {
-        (true, "mp4" | "m4v" | "mov") => extension,
-        (true, _) => "mp4".into(),
-        (false, "mp3" | "wav" | "flac") => extension,
-        (false, _) => "m4a".into(),
-    };
-    input.with_extension(format!("cut.{extension}"))
-}
-
-fn summary(args: &Args, cuts: &[Cut], duration: f64) {
-    if args.dry_run && !args.json {
-        for cut in cuts {
-            let reason = format!("{:?}", cut.reason).to_lowercase();
-            println!(
-                "{} -> {}  {:5.2}s  {reason}",
-                clock(cut.span.start),
-                clock(cut.span.end),
-                cut.span.len()
-            );
-        }
-    }
-    if args.quiet {
-        return;
-    }
+fn summary(args: &Args, cuts: &[Cut], duration: f64) -> String {
     let count = |reason| cuts.iter().filter(|c| c.reason == reason).count();
-    let removed: f64 = cuts.iter().map(|c| c.span.len()).sum();
     let mut parts = vec![format!("{} pauses", count(Reason::Silence))];
     if !args.no_fillers {
         parts.push(format!("{} fillers", count(Reason::Filler)));
@@ -219,51 +166,12 @@ fn summary(args: &Args, cuts: &[Cut], duration: f64) {
     if args.aggressive {
         parts.push(format!("{} markers", count(Reason::Marker)));
     }
-    eprintln!(
-        "{}: {} -> {}, {removed:.0}s shorter",
-        parts.join(", "),
-        clock(duration),
-        clock(duration - removed)
-    );
+    let removed: f64 = cuts.iter().map(|c| c.span.len()).sum();
+    let (before, after) = (clock(duration), clock(duration - removed));
+    format!("{}: {before} -> {after}, {removed:.0}s shorter", parts.join(", "))
 }
 
 fn clock(t: f64) -> String {
     let minutes = (t / 60.0).floor();
     format!("{:02}:{:02}:{:05.2}", (minutes / 60.0).floor(), minutes % 60.0, t - minutes * 60.0)
-}
-
-/// Progress on standard error; nothing at all when quiet.
-struct Ui {
-    bar: ProgressBar,
-    quiet: bool,
-}
-
-impl Ui {
-    fn new(quiet: bool) -> Self {
-        let bar = if quiet { ProgressBar::hidden() } else { ProgressBar::new_spinner() };
-        bar.enable_steady_tick(std::time::Duration::from_millis(120));
-        Self { bar, quiet }
-    }
-
-    /// Shows how far a stage is, or just its name when `total` is zero.
-    fn progress(&self, stage: &str, done: u64, total: u64) {
-        let template =
-            if total > 0 { "{spinner} {msg} {wide_bar} {percent:>3}%" } else { "{spinner} {msg}" };
-        if self.bar.message() != stage {
-            self.bar.set_style(ProgressStyle::with_template(template).expect("valid template"));
-            self.bar.set_message(stage.to_owned());
-        }
-        self.bar.set_length(total.max(1));
-        self.bar.set_position(done);
-    }
-
-    fn say(&self, text: &str) {
-        if !self.quiet {
-            self.bar.suspend(|| eprintln!("{text}"));
-        }
-    }
-
-    fn clear(&self) {
-        self.bar.finish_and_clear();
-    }
 }

@@ -9,14 +9,20 @@ Removes silences and filler words ("ehm", "eee", "mmm") from a video, on your ow
 
 ## Install
 
-You need [ffmpeg](https://ffmpeg.org), [Rust](https://rustup.rs) and CMake. On a Mac:
+You need [ffmpeg](https://ffmpeg.org) 7 or later, [Rust](https://rustup.rs) 1.91 or later, CMake and a C++ compiler. On a Mac:
 
 ```bash
 brew install ffmpeg cmake rust
 cargo install --locked --git https://github.com/AndreaGiulianini/tightcut
 ```
 
-With an NVIDIA card, add `--features cuda`. Development and testing happen on Apple Silicon; Linux and Windows should work but have not been tried.
+| | Finding fillers | Encoding |
+| --- | --- | --- |
+| Apple Silicon | GPU | VideoToolbox |
+| NVIDIA, with `--features cuda` and the CUDA toolkit | GPU | NVENC |
+| Anything else | CPU, slower | x264 / x265 |
+
+It is developed on Apple Silicon, and the tests run on Linux and Windows too. On the CPU, finding the fillers in 10 minutes of sound takes about 3 and a half minutes. The CUDA build compiles, but has not been tried on a real card.
 
 The first run downloads the filler model (2.3 GB, 1.2 GB once stored) to `~/.cache/tightcut`.
 
@@ -32,12 +38,12 @@ The analysis is remembered, so trying other settings on the same file takes no t
 
 | Option | Default | |
 | --- | --- | --- |
-| `-o, --output` | `<input>.cut.<ext>` | Output file. |
+| `-o, --output` | `<input>.cut.<ext>` | Output file, replaced if it exists. |
 | `--max-silence` | `0.5` | Pauses longer than this many seconds are shortened. |
 | `--pad` | `0.08` | Silence left on each side of a cut, in seconds. |
 | `--no-fillers` | | Cut only silences. |
 | `--aggressive` | | Also cut discourse markers next to a pause (*cioè, tipo, diciamo, praticamente, insomma, boh, ecco, appunto, comunque, allora*). Downloads a speech recogniser (740 MB). |
-| `--markers` | the list above | Other words for `--aggressive`, separated by commas. |
+| `--markers` | the list above | With `--aggressive`, the words to look for, separated by commas. |
 | `--full` | | Encode the whole video again. Slower; for players or editors that dislike the default output. |
 | `--encoder` | `auto` | `videotoolbox`, `nvenc` or `software`. |
 | `--dry-run` | | Show the cuts without making them. |
@@ -45,7 +51,7 @@ The analysis is remembered, so trying other settings on the same file takes no t
 | `--no-cache` | | Analyse the file again. |
 | `-q, --quiet` | | Only print errors. |
 
-Input can be anything ffmpeg reads, audio files included. H.264 and HEVC video (4:2:0) is copied; other formats are encoded again automatically. Only the first audio track is used.
+Input can be anything ffmpeg reads, audio files included. H.264 and HEVC video (4:2:0) is copied, with constant or variable frame rate; other formats are encoded again automatically. Only the first audio track is used.
 
 ## How it works
 
@@ -56,12 +62,17 @@ Input can be anything ffmpeg reads, audio files included. H.264 and HEVC video (
 
 | File | |
 | --- | --- |
+| `main.rs`, `ui.rs` | Options and messages |
+| `analysis.rs` | Runs the models below on the audio |
 | `vad.rs` | Pauses |
 | `fillers.rs`, `fbank.rs` | Filled-pause model and its audio features |
 | `words.rs` | Discourse markers |
+| `models.rs`, `cache.rs` | Downloaded models and past analyses |
 | `plan.rs` | What to cut, and which frames to show |
-| `render.rs`, `mp4.rs`, `media.rs` | Output, container, ffmpeg |
-| `cache.rs` | Models and past analyses |
+| `render.rs`, `smart.rs` | The output: encoded in full, or copying frames |
+| `splice.rs` | Joins the audio |
+| `mp4.rs` | Reads and writes the container |
+| `media.rs`, `encoder.rs`, `temp.rs` | ffmpeg, its encoders, temporary files |
 
 ## How good it is
 
@@ -87,6 +98,7 @@ Time for whole 4K episodes on an Apple M4, first run:
 
 - Now and then a short vowel, such as the Italian "è", is taken for a hesitation. Check the result before publishing.
 - The filler model was trained on Slovenian. It has only been checked here on Italian.
+- H.264 with open GOPs, common in TV recordings, is encoded again in full on a Mac.
 - Dolby Vision metadata is dropped; the video stays HDR (tested with HLG, the iPhone's format).
 
 ## Development
@@ -95,6 +107,8 @@ Time for whole 4K episodes on an Apple M4, first run:
 cargo test
 cargo clippy --all-targets
 ```
+
+The tests need ffmpeg: some cut a clip whose frames are numbered, and check that the right ones come out.
 
 ## Licence
 

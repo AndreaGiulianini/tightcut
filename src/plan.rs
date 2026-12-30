@@ -27,6 +27,16 @@ pub enum Reason {
     Marker,
 }
 
+impl Reason {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Silence => "silence",
+            Self::Filler => "filler",
+            Self::Marker => "marker",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Cut {
     #[serde(flatten)]
